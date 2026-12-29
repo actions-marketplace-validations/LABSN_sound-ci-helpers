@@ -4,7 +4,7 @@
 # https://support.microsoft.com/en-us/help/2921916/the-untrusted-publisher-dialog-box-appears-when-you-install-a-driver-i
 function DownloadVirtualSoundcard () {
     $webclient = New-Object System.Net.WebClient
-    $url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip"
+    $url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
     $filepath = $pwd.Path + "\vbcable.zip"
     Write-Host "Downloading" $url
     $retry_attempts = 2
@@ -25,13 +25,39 @@ function DownloadVirtualSoundcard () {
     }
 }
 
+function InstallDriver ($inf) {
+    Write-Host "Installing" $inf
+    .\devcon.exe install $inf VBAudioVACWDM | Out-Host
+    $devices = @(Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains "VBAudioVACWDM" })
+    $devices | Format-Table -AutoSize Status, FriendlyName, InstanceId | Out-String | Write-Host
+    return ($devices.Count -gt 0) -and -not ($devices | Where-Object { $_.Status -ne "OK" })
+}
+
 function main () {
     Push-Location $PSScriptRoot
     DownloadVirtualSoundcard
-    Expand-Archive -LiteralPath vbcable.zip -DestinationPath vbcable
-    certutil -addstore "TrustedPublisher" vbcable.cer
-    # PnPutil.exe -i -a vbcable/vbMmeCable64_win7.inf
-    .\devcon.exe install vbcable\vbMmeCable64_win7.inf VBAudioVACWDM
+    Expand-Archive -LiteralPath vbcable.zip -DestinationPath vbcable -Force
+    # Without this option, WASAPI loopback recordings of the win10 driver are silent
+    reg add HKLM\SOFTWARE\VB-Audio\Cable /v VBAudioCableWDM_LoopBack /t REG_DWORD /d 1 /f | Out-Host
+    # The win10 driver is attestation-signed, which Windows Server may refuse to load
+    if (-not (InstallDriver vbcable\vbMmeCable64_win10.inf)) {
+        Write-Host "win10 driver failed, falling back to win7 driver"
+        .\devcon.exe remove VBAudioVACWDM | Out-Host
+        certutil -addstore "TrustedPublisher" vbcable.cer
+        if (-not (InstallDriver vbcable\vbMmeCable64_win7.inf)) {
+            Write-Warning "VB-CABLE device does not report OK status"
+        }
+    }
+    # Restart so the new endpoints show up without waiting for the audio service to notice them
+    foreach ($svc in 'AudioEndpointBuilder', 'AudioSrv') {
+        try {
+            Restart-Service -Name $svc -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Could not restart ${svc}: $_"
+        }
+    }
+    # GitHub's Windows Server images deny the microphone, and so all inputs, to the user
+    reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f | Out-Host
     Pop-location
 }
 
